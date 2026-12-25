@@ -223,25 +223,78 @@ func TestClient_GetCreateMeta_CloudParsesFields(t *testing.T) {
 	testkit.AssertEqual(t, "priority allowed value", fields[1].AllowedValues[0].Name, "High")
 }
 
-func TestClient_GetCreateMeta_ServerParsesNestedFields(t *testing.T) {
+func TestClient_GetCreateMeta_ServerReadsEveryPage(t *testing.T) {
 	t.Parallel()
 
-	client, recorded := newRecordingClient(t, serverOpts(), testkit.StubResponse{
-		Status: http.StatusOK,
-		Body: `{"projects": [{"issuetypes": [{"fields": {
-			"summary": {"name": "Summary", "required": true, "schema": {"type": "string", "system": "summary"}}
-		}}]}]}`,
-	})
+	client, recorded := newSequenceClient(t, serverOpts(),
+		testkit.StubResponse{Status: http.StatusOK, Body: `{
+			"startAt": 0, "maxResults": 1, "total": 2, "isLast": false,
+			"values": [{"fieldId": "summary", "name": "Summary", "required": true, "schema": {"type": "string", "system": "summary"}}]
+		}`},
+		testkit.StubResponse{Status: http.StatusOK, Body: `{
+			"startAt": 1, "maxResults": 1, "total": 2, "isLast": true,
+			"values": [{"fieldId": "customfield_1", "name": "Team", "required": false, "schema": {"type": "option"}, "allowedValues": [{"id": "7", "value": "Core"}]}]
+		}`},
+	)
 
 	fields, err := client.GetCreateMeta(t.Context(), "OPS", "10002")
 	if err != nil {
 		t.Fatalf("GetCreateMeta: %v", err)
 	}
 
-	testkit.AssertEqual(t, "path", recorded.Path, "/rest/api/2/issue/createmeta")
-	testkit.AssertEqual(t, "projectKeys query", recorded.Query.Get("projectKeys"), "OPS")
+	if len(*recorded) != 2 {
+		t.Fatalf("requests = %d, want 2", len(*recorded))
+	}
+	for _, r := range *recorded {
+		testkit.AssertEqual(t, "path", r.Path, "/rest/api/2/issue/createmeta/OPS/issuetypes/10002")
+	}
+	testkit.AssertEqual(t, "second startAt", (*recorded)[1].Query.Get("startAt"), "1")
+	if len(fields) != 2 {
+		t.Fatalf("len(fields) = %d, want 2", len(fields))
+	}
+	testkit.AssertEqual(t, "fields[0].FieldID", fields[0].FieldID, "summary")
+	testkit.AssertEqual(t, "fields[0].Required", fields[0].Required, true)
+	if len(fields[1].AllowedValues) != 1 {
+		t.Fatalf("team AllowedValues = %#v, want one", fields[1].AllowedValues)
+	}
+	testkit.AssertEqual(t, "team allowed value", fields[1].AllowedValues[0].Name, "Core")
+}
+
+func TestClient_GetCreateMeta_OldServerFallsBack(t *testing.T) {
+	t.Parallel()
+
+	client, recorded := newSequenceClient(t, serverOpts(),
+		testkit.StubResponse{Status: http.StatusNotFound, Body: `{}`},
+		testkit.StubResponse{Status: http.StatusOK, Body: `{"projects": [{"issuetypes": [{"fields": {
+			"summary": {"name": "Summary", "required": true, "schema": {"type": "string", "system": "summary"}}
+		}}]}]}`},
+	)
+
+	fields, err := client.GetCreateMeta(t.Context(), "OPS", "10002")
+	if err != nil {
+		t.Fatalf("GetCreateMeta: %v", err)
+	}
+
+	if len(*recorded) != 2 {
+		t.Fatalf("requests = %d, want 2", len(*recorded))
+	}
+	testkit.AssertEqual(t, "path", (*recorded)[1].Path, "/rest/api/2/issue/createmeta")
+	testkit.AssertEqual(t, "projectKeys query", (*recorded)[1].Query.Get("projectKeys"), "OPS")
 	if len(fields) != 1 {
 		t.Fatalf("len(fields) = %d, want 1", len(fields))
 	}
 	testkit.AssertEqual(t, "fields[0].FieldID", fields[0].FieldID, "summary")
+}
+
+func TestClient_GetCreateMeta_ServerErrorDoesNotFallBack(t *testing.T) {
+	t.Parallel()
+
+	client, recorded := newSequenceClient(t, serverOpts(),
+		testkit.StubResponse{Status: http.StatusBadRequest, Body: `{"errorMessages": ["No project could be found"]}`},
+	)
+
+	if _, err := client.GetCreateMeta(t.Context(), "OPS", "10002"); err == nil {
+		t.Fatal("GetCreateMeta: want an error")
+	}
+	testkit.AssertEqual(t, "requests", len(*recorded), 1)
 }

@@ -7,6 +7,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Creating an issue on Jira Data Center 9 and later no longer fails with a 404. The fields now come from the create metadata endpoint per issue type, with the old endpoint kept for Jira Server before 8.4 (#135)
+
 ## [2.19.2] - 2026-07-08
 
 ### Fixed
