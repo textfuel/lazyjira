@@ -224,9 +224,9 @@ func TestClient_GetCreateMeta_AllowedValueNameFallsBackToValue(t *testing.T) {
 		{
 			name: "server",
 			opts: serverOpts(),
-			body: `{"projects": [{"issuetypes": [{"fields": {
-				"customfield_77": {"name": "Flavor", "schema": {"type": "option"}, "allowedValues": [{"id": "9", "value": "Vanilla"}]}
-			}}]}]}`,
+			body: `{"startAt": 0, "total": 1, "isLast": true, "values": [
+				{"fieldId": "customfield_77", "name": "Flavor", "schema": {"type": "option"}, "allowedValues": [{"id": "9", "value": "Vanilla"}]}
+			]}`,
 		},
 	}
 
@@ -249,10 +249,13 @@ func TestClient_GetCreateMeta_AllowedValueNameFallsBackToValue(t *testing.T) {
 	}
 }
 
-func TestClient_GetCreateMeta_ServerWithoutMatchReturnsNil(t *testing.T) {
+func TestClient_GetCreateMeta_OldServerWithoutMatchReturnsNil(t *testing.T) {
 	t.Parallel()
 
-	client, _ := newRecordingClient(t, serverOpts(), testkit.StubResponse{Status: http.StatusOK, Body: `{"projects": []}`})
+	client, _ := newSequenceClient(t, serverOpts(),
+		testkit.StubResponse{Status: http.StatusNotFound, Body: `{}`},
+		testkit.StubResponse{Status: http.StatusOK, Body: `{"projects": []}`},
+	)
 
 	fields, err := client.GetCreateMeta(t.Context(), "OPS", "10002")
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -556,94 +557,94 @@ func (c *Client) CreateIssue(ctx context.Context, fields map[string]any) (*Issue
 }
 
 func (c *Client) GetCreateMeta(ctx context.Context, projectKey, issueTypeID string) ([]CreateMetaField, error) {
-	if c.isCloud {
-		return c.getCreateMetaCloud(ctx, projectKey, issueTypeID)
+	fields, err := c.getCreateMetaPaged(ctx, projectKey, issueTypeID)
+	var apiErr *APIError
+	if c.isCloud || !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		return fields, err
 	}
-	return c.getCreateMetaServer(ctx, projectKey, issueTypeID)
-}
-
-func (c *Client) getCreateMetaCloud(ctx context.Context, projectKey, issueTypeID string) ([]CreateMetaField, error) {
-	type rawField struct {
-		FieldID  string `json:"fieldId"`
-		Name     string `json:"name"`
-		Required bool   `json:"required"`
-		Schema   struct {
-			Type   string `json:"type"`
-			System string `json:"system"`
-			Custom string `json:"custom"`
-			Items  string `json:"items"`
-		} `json:"schema"`
-		AllowedValues []struct {
-			ID    string `json:"id"`
-			Name  string `json:"name"`
-			Value string `json:"value"`
-		} `json:"allowedValues"`
-	}
-
-	basePath := "/issue/createmeta/" + url.PathEscape(projectKey) + "/issuetypes/" + url.PathEscape(issueTypeID)
-
-	const maxPages = 20
-	var allRaw []rawField
-	startAt := 0
-	for range maxPages {
-		var raw struct {
-			StartAt    int        `json:"startAt"`
-			MaxResults int        `json:"maxResults"`
-			Total      int        `json:"total"`
-			Fields     []rawField `json:"fields"`
-		}
-		path := fmt.Sprintf("%s?startAt=%d&maxResults=200", basePath, startAt)
-		err := c.do(ctx, http.MethodGet, path, nil, &raw)
-		if err != nil {
-			return nil, fmt.Errorf("get create meta: %w", err)
-		}
-		c.log("  createmeta: startAt=%d total=%d got=%d\n", raw.StartAt, raw.Total, len(raw.Fields))
-		allRaw = append(allRaw, raw.Fields...)
-		if len(allRaw) >= raw.Total || len(raw.Fields) == 0 {
-			break
-		}
-		startAt = len(allRaw)
-	}
-
-	fields := make([]CreateMetaField, 0, len(allRaw))
-	for _, f := range allRaw {
-		cf := CreateMetaField{
-			FieldID:  f.FieldID,
-			Name:     f.Name,
-			Required: f.Required,
-			Schema:   CreateMetaSchema{Type: f.Schema.Type, System: f.Schema.System, Custom: f.Schema.Custom, Items: f.Schema.Items},
-		}
-		for _, v := range f.AllowedValues {
-			name := v.Name
-			if name == "" {
-				name = v.Value
-			}
-			cf.AllowedValues = append(cf.AllowedValues, CreateMetaValue{ID: v.ID, Name: name})
-		}
-		fields = append(fields, cf)
+	// Jira Server before 8.4 has no endpoint per issue type
+	fields, legacyErr := c.getCreateMetaLegacy(ctx, projectKey, issueTypeID)
+	if legacyErr != nil {
+		return nil, errors.Join(err, legacyErr)
 	}
 	return fields, nil
 }
 
-func (c *Client) getCreateMetaServer(ctx context.Context, projectKey, issueTypeID string) ([]CreateMetaField, error) {
+type rawCreateMetaField struct {
+	FieldID  string `json:"fieldId"`
+	Name     string `json:"name"`
+	Required bool   `json:"required"`
+	Schema   struct {
+		Type   string `json:"type"`
+		System string `json:"system"`
+		Custom string `json:"custom"`
+		Items  string `json:"items"`
+	} `json:"schema"`
+	AllowedValues []struct {
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	} `json:"allowedValues"`
+}
+
+func (f rawCreateMetaField) toCreateMetaField() CreateMetaField {
+	cf := CreateMetaField{
+		FieldID:  f.FieldID,
+		Name:     f.Name,
+		Required: f.Required,
+		Schema:   CreateMetaSchema{Type: f.Schema.Type, System: f.Schema.System, Custom: f.Schema.Custom, Items: f.Schema.Items},
+	}
+	for _, v := range f.AllowedValues {
+		name := v.Name
+		if name == "" {
+			name = v.Value
+		}
+		cf.AllowedValues = append(cf.AllowedValues, CreateMetaValue{ID: v.ID, Name: name})
+	}
+	return cf
+}
+
+// getCreateMetaPaged reads the fields of one issue type page by page. Cloud
+// lists them under "fields", Server and Data Center (8.4 and later) under "values".
+func (c *Client) getCreateMetaPaged(ctx context.Context, projectKey, issueTypeID string) ([]CreateMetaField, error) {
+	basePath := "/issue/createmeta/" + url.PathEscape(projectKey) + "/issuetypes/" + url.PathEscape(issueTypeID)
+
+	const maxPages = 20
+	fields := []CreateMetaField{}
+	for range maxPages {
+		var raw struct {
+			StartAt int                  `json:"startAt"`
+			Total   int                  `json:"total"`
+			IsLast  bool                 `json:"isLast"`
+			Fields  []rawCreateMetaField `json:"fields"`
+			Values  []rawCreateMetaField `json:"values"`
+		}
+		path := fmt.Sprintf("%s?startAt=%d&maxResults=200", basePath, len(fields))
+		err := c.do(ctx, http.MethodGet, path, nil, &raw)
+		if err != nil {
+			return nil, fmt.Errorf("get create meta: %w", err)
+		}
+		page := raw.Fields
+		if !c.isCloud {
+			page = raw.Values
+		}
+		c.log("  createmeta: startAt=%d total=%d got=%d\n", raw.StartAt, raw.Total, len(page))
+		for _, f := range page {
+			fields = append(fields, f.toCreateMetaField())
+		}
+		if raw.IsLast || len(fields) >= raw.Total || len(page) == 0 {
+			break
+		}
+	}
+	return fields, nil
+}
+
+// getCreateMetaLegacy uses the endpoint that Jira 9.0 removed.
+func (c *Client) getCreateMetaLegacy(ctx context.Context, projectKey, issueTypeID string) ([]CreateMetaField, error) {
 	var raw struct {
 		Projects []struct {
 			IssueTypes []struct {
-				Fields map[string]struct {
-					Name     string `json:"name"`
-					Required bool   `json:"required"`
-					Schema   struct {
-						Type   string `json:"type"`
-						System string `json:"system"`
-						Custom string `json:"custom"`
-						Items  string `json:"items"`
-					} `json:"schema"`
-					AllowedValues []struct {
-						ID    string `json:"id"`
-						Name  string `json:"name"`
-						Value string `json:"value"`
-					} `json:"allowedValues"`
-				} `json:"fields"`
+				Fields map[string]rawCreateMetaField `json:"fields"`
 			} `json:"issuetypes"`
 		} `json:"projects"`
 	}
@@ -659,20 +660,8 @@ func (c *Client) getCreateMetaServer(ctx context.Context, projectKey, issueTypeI
 	rawFields := raw.Projects[0].IssueTypes[0].Fields
 	fields := make([]CreateMetaField, 0, len(rawFields))
 	for id, f := range rawFields {
-		cf := CreateMetaField{
-			FieldID:  id,
-			Name:     f.Name,
-			Required: f.Required,
-			Schema:   CreateMetaSchema{Type: f.Schema.Type, System: f.Schema.System, Custom: f.Schema.Custom, Items: f.Schema.Items},
-		}
-		for _, v := range f.AllowedValues {
-			name := v.Name
-			if name == "" {
-				name = v.Value
-			}
-			cf.AllowedValues = append(cf.AllowedValues, CreateMetaValue{ID: v.ID, Name: name})
-		}
-		fields = append(fields, cf)
+		f.FieldID = id
+		fields = append(fields, f.toCreateMetaField())
 	}
 	return fields, nil
 }
